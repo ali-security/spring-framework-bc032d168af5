@@ -23,13 +23,24 @@ import java.lang.annotation.RetentionPolicy;
 import java.lang.annotation.Target;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.Collections;
+import java.util.List;
+import java.util.Queue;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 import io.netty.buffer.PooledByteBufAllocator;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
@@ -38,15 +49,19 @@ import reactor.core.Exceptions;
 import reactor.core.publisher.BaseSubscriber;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
+import reactor.core.scheduler.Scheduler;
+import reactor.core.scheduler.Schedulers;
 import reactor.test.StepVerifier;
 
 import org.springframework.core.codec.DecodingException;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.core.io.Resource;
 import org.springframework.core.io.buffer.DataBuffer;
-import org.springframework.core.io.buffer.DataBufferFactory;
+import org.springframework.core.io.buffer.DataBufferLimitException;
 import org.springframework.core.io.buffer.DataBufferUtils;
+import org.springframework.core.io.buffer.NettyDataBuffer;
 import org.springframework.core.io.buffer.NettyDataBufferFactory;
+import org.springframework.core.io.buffer.PooledDataBuffer;
 import org.springframework.http.MediaType;
 import org.springframework.lang.Nullable;
 import org.springframework.web.testfixture.http.server.reactive.MockServerHttpRequest;
@@ -61,9 +76,11 @@ import static org.springframework.core.ResolvableType.forClass;
 import static org.springframework.core.io.buffer.DataBufferUtils.release;
 
 /**
+ * Tests for {@link DefaultPartHttpMessageReader}.
+ *
  * @author Arjen Poutsma
  */
-class DefaultPartHttpMessageReaderTests  {
+class DefaultPartHttpMessageReaderTests {
 
 	private static final String LOREM_IPSUM = "Lorem ipsum dolor sit amet, consectetur adipiscing elit. Integer iaculis metus id vestibulum nullam.";
 
@@ -71,7 +88,18 @@ class DefaultPartHttpMessageReaderTests  {
 
 	private static final int BUFFER_SIZE = 64;
 
-	private static final DataBufferFactory bufferFactory = new NettyDataBufferFactory(new PooledByteBufAllocator());
+	private final LeakCheckingDataBufferFactory bufferFactory = new LeakCheckingDataBufferFactory();
+
+
+	/**
+	 * Checks that all buffers handed out by {@link #bufferFactory} have been released,
+	 * throwing an {@link AssertionError} if not.
+	 */
+	@AfterEach
+	void checkForLeaks() {
+		this.bufferFactory.checkForLeaks(Duration.ofSeconds(1));
+	}
+
 
 	@ParameterizedDefaultPartHttpMessageReaderTest
 	void canRead(DefaultPartHttpMessageReader reader) {
@@ -162,7 +190,7 @@ class DefaultPartHttpMessageReaderTests  {
 				new ClassPathResource("simple.multipart", getClass()), "simple-boundary");
 		Flux<Part> result = reader.read(forClass(Part.class), request, emptyMap());
 
-		StepVerifier.create(result, 1)
+		StepVerifier.create(result)
 				.consumeNextWith(part -> part.content().subscribe(DataBufferUtils::release))
 				.thenCancel()
 				.verify();
@@ -218,7 +246,7 @@ class DefaultPartHttpMessageReaderTests  {
 	@Test
 	void tooManyParts() throws InterruptedException {
 		MockServerHttpRequest request = createRequest(
-				new ClassPathResource("simple.multipart", getClass()), "simple-boundary");
+				new ClassPathResource("files.multipart", getClass()), "----WebKitFormBoundaryG8fJ50opQOML0oGD");
 
 		DefaultPartHttpMessageReader reader = new DefaultPartHttpMessageReader();
 		reader.setMaxParts(1);
@@ -227,8 +255,7 @@ class DefaultPartHttpMessageReaderTests  {
 
 		CountDownLatch latch = new CountDownLatch(1);
 		StepVerifier.create(result)
-				.consumeNextWith(part -> testPart(part, null,
-						"This is implicitly typed plain ASCII text.\r\nIt does NOT end with a linebreak.", latch)).as("Part 1")
+				.consumeNextWith(part -> testBrowserFile(part, "file2", "a.txt", LOREM_IPSUM, latch)).as("Part 1")
 				.expectError(DecodingException.class)
 				.verify();
 
@@ -273,7 +300,7 @@ class DefaultPartHttpMessageReaderTests  {
 
 	// gh-27612
 	@Test
-	void exceedHeaderLimit() throws InterruptedException {
+	void largeBufferForHeaderDoesNotExceedLimit() throws InterruptedException {
 		Flux<DataBuffer> body = DataBufferUtils
 				.readByteChannel((new ClassPathResource("files.multipart", getClass()))::readableChannel, bufferFactory, 282);
 
@@ -295,6 +322,129 @@ class DefaultPartHttpMessageReaderTests  {
 				.verifyComplete();
 
 		latch.await();
+	}
+
+	@Test
+	void exceedHeaderLimit() {
+		MockServerHttpRequest request = createRequest(
+				new ClassPathResource("files.multipart", getClass()), "\"----WebKitFormBoundaryG8fJ50opQOML0oGD\"");
+
+		DefaultPartHttpMessageReader reader = new DefaultPartHttpMessageReader();
+		reader.setMaxHeadersSize(80);
+		Flux<Part> result = reader.read(forClass(Part.class), request, emptyMap());
+
+		StepVerifier.create(result)
+				.expectError(DataBufferLimitException.class)
+				.verify();
+	}
+
+	@Test
+	void exceedHeaderLimitInSingleBuffer() {
+		Flux<DataBuffer> body = DataBufferUtils
+				.readByteChannel((new ClassPathResource("files.multipart", getClass()))::readableChannel, bufferFactory, 1024);
+
+		MediaType contentType = new MediaType("multipart", "form-data", singletonMap("boundary", "----WebKitFormBoundaryG8fJ50opQOML0oGD"));
+		MockServerHttpRequest request = MockServerHttpRequest.post("/")
+				.contentType(contentType)
+				.body(body);
+
+		DefaultPartHttpMessageReader reader = new DefaultPartHttpMessageReader();
+		reader.setMaxHeadersSize(80);
+		Flux<Part> result = reader.read(forClass(Part.class), request, emptyMap());
+
+		StepVerifier.create(result)
+				.expectError(DataBufferLimitException.class)
+				.verify();
+	}
+
+	@Test
+	void noTokenRequestedWhileStoringFile(@TempDir Path tempDir) throws IOException {
+		Queue<Runnable> blockingTasks = new ConcurrentLinkedQueue<>();
+		Scheduler blockingScheduler = Schedulers.fromExecutor(blockingTasks::add);
+
+		DefaultPartHttpMessageReader reader = new DefaultPartHttpMessageReader();
+		reader.setStreaming(false);
+		reader.setMaxInMemorySize(10);
+		reader.setFileStorageDirectory(tempDir);
+		reader.setBlockingOperationScheduler(blockingScheduler);
+
+		Flux<DataBuffer> body = DataBufferUtils
+				.readByteChannel((new ClassPathResource("files.multipart", getClass()))::readableChannel, bufferFactory, 16);
+		MediaType contentType = new MediaType("multipart", "form-data", singletonMap("boundary", "----WebKitFormBoundaryG8fJ50opQOML0oGD"));
+		MockServerHttpRequest request = MockServerHttpRequest.post("/")
+				.contentType(contentType)
+				.body(body);
+
+		List<Part> parts = new CopyOnWriteArrayList<>();
+		AtomicReference<Throwable> error = new AtomicReference<>();
+		AtomicBoolean completed = new AtomicBoolean();
+		BaseSubscriber<Part> subscriber = new BaseSubscriber<Part>() {
+			@Override
+			protected void hookOnSubscribe(Subscription subscription) {
+				request(1);
+			}
+
+			@Override
+			protected void hookOnNext(Part part) {
+				parts.add(part);
+			}
+
+			@Override
+			protected void hookOnError(Throwable throwable) {
+				error.set(throwable);
+			}
+
+			@Override
+			protected void hookOnComplete() {
+				completed.set(true);
+			}
+		};
+		reader.read(forClass(Part.class), request, emptyMap()).subscribe(subscriber);
+
+		// the in-memory limit has been exceeded, and the temporary file is being created
+		assertThat(blockingTasks).isNotEmpty();
+		assertThat(parts).isEmpty();
+
+		// additional demand while the file is being created must not pull in body tokens
+		subscriber.request(1);
+		assertThat(error.get()).isNull();
+
+		// create the file; the buffered content is now being written to it
+		blockingTasks.poll().run();
+		assertThat(blockingTasks).isNotEmpty();
+
+		// additional demand while the file is being written must not pull in body tokens
+		subscriber.request(1);
+		assertThat(error.get()).isNull();
+
+		drain(blockingTasks);
+
+		assertThat(error.get()).isNull();
+		assertThat(completed).isTrue();
+		assertThat(parts).hasSize(2);
+		assertThat(parts).allMatch(part -> part instanceof FilePart);
+		assertThat(((FilePart) parts.get(0)).filename()).isEqualTo("a.txt");
+		assertThat(((FilePart) parts.get(1)).filename()).isEqualTo("b.txt");
+
+		List<String> contents = new CopyOnWriteArrayList<>();
+		for (Part part : parts) {
+			DataBufferUtils.join(part.content())
+					.map(buffer -> {
+						String content = buffer.toString(UTF_8);
+						release(buffer);
+						return content;
+					})
+					.subscribe(contents::add);
+		}
+		drain(blockingTasks);
+		assertThat(contents).containsExactly(LOREM_IPSUM, MUSPI_MEROL);
+	}
+
+	private static void drain(Queue<Runnable> tasks) {
+		Runnable task;
+		while ((task = tasks.poll()) != null) {
+			task.run();
+		}
 	}
 
 	private void testBrowser(DefaultPartHttpMessageReader reader, Resource resource, String boundary)
@@ -388,6 +538,66 @@ class DefaultPartHttpMessageReaderTests  {
 		}
 		catch (IOException ex) {
 			throw new AssertionError(ex);
+		}
+	}
+
+
+	/**
+	 * {@link NettyDataBufferFactory} that keeps track of the buffers it allocated, so that
+	 * tests can verify that all of them have been released.
+	 * <p>Contrary to {@code LeakAwareDataBufferFactory} this factory does not wrap the
+	 * buffers it hands out: {@link MultipartParser} joins the header buffers of a part
+	 * through {@link NettyDataBufferFactory#join(List)}, which only accepts
+	 * {@link NettyDataBuffer} instances. Slices retain their parent buffer, so a slice
+	 * that is not released keeps the allocated buffer it originates from allocated.
+	 */
+	private static final class LeakCheckingDataBufferFactory extends NettyDataBufferFactory {
+
+		private final List<NettyDataBuffer> created = new CopyOnWriteArrayList<>();
+
+		LeakCheckingDataBufferFactory() {
+			super(new PooledByteBufAllocator());
+		}
+
+		@Override
+		public NettyDataBuffer allocateBuffer() {
+			return track(super.allocateBuffer());
+		}
+
+		@Override
+		public NettyDataBuffer allocateBuffer(int initialCapacity) {
+			return track(super.allocateBuffer(initialCapacity));
+		}
+
+		private NettyDataBuffer track(NettyDataBuffer buffer) {
+			this.created.add(buffer);
+			return buffer;
+		}
+
+		/**
+		 * Wait up to the given timeout for all allocated buffers to be released, and
+		 * throw an {@link AssertionError} for those that are still allocated.
+		 */
+		void checkForLeaks(Duration timeout) {
+			Instant start = Instant.now();
+			while (true) {
+				List<NettyDataBuffer> leaks = this.created.stream()
+						.filter(PooledDataBuffer::isAllocated)
+						.collect(Collectors.toList());
+				if (leaks.isEmpty()) {
+					return;
+				}
+				if (Instant.now().isBefore(start.plus(timeout))) {
+					try {
+						Thread.sleep(50);
+					}
+					catch (InterruptedException ex) {
+						Thread.currentThread().interrupt();
+					}
+					continue;
+				}
+				throw new AssertionError(leaks.size() + " buffer leak(s) detected: " + leaks);
+			}
 		}
 	}
 
