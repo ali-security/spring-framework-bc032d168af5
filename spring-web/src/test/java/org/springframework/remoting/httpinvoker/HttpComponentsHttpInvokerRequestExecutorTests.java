@@ -17,13 +17,17 @@
 package org.springframework.remoting.httpinvoker;
 
 import java.io.IOException;
+import java.util.Locale;
 
+import org.apache.http.HttpResponse;
+import org.apache.http.HttpVersion;
 import org.apache.http.client.HttpClient;
 import org.apache.http.client.config.RequestConfig;
 import org.apache.http.client.methods.Configurable;
 import org.apache.http.client.methods.HttpPost;
 import org.apache.http.impl.client.CloseableHttpClient;
 import org.apache.http.impl.client.HttpClientBuilder;
+import org.apache.http.message.BasicHttpResponse;
 import org.junit.jupiter.api.Test;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -159,6 +163,34 @@ public class HttpComponentsHttpInvokerRequestExecutorTests {
 		HttpInvokerClientConfiguration config = mockHttpInvokerClientConfiguration("https://fake-service");
 		HttpPost httpPost = executor.createHttpPost(config);
 		assertThat(httpPost.getConfig()).as("custom request config should not be set").isNull();
+	}
+
+	@Test
+	public void isGzipResponse() {
+		HttpComponentsHttpInvokerRequestExecutor executor = new HttpComponentsHttpInvokerRequestExecutor();
+		assertThat(executor.isGzipResponse(gzipResponse("gzip"))).isTrue();
+		assertThat(executor.isGzipResponse(gzipResponse("GZIP"))).isTrue();
+		assertThat(executor.isGzipResponse(gzipResponse("identity"))).isFalse();
+	}
+
+	@Test
+	public void isGzipResponseWithTurkishDefaultLocale() {
+		Locale defaultLocale = Locale.getDefault();
+		try {
+			Locale.setDefault(new Locale("tr", "TR"));
+			HttpComponentsHttpInvokerRequestExecutor executor = new HttpComponentsHttpInvokerRequestExecutor();
+			assertThat(executor.isGzipResponse(gzipResponse("GZIP"))).isTrue();
+			assertThat(executor.isGzipResponse(gzipResponse("x-GZIP"))).isTrue();
+		}
+		finally {
+			Locale.setDefault(defaultLocale);
+		}
+	}
+
+	private static HttpResponse gzipResponse(String contentEncoding) {
+		HttpResponse response = new BasicHttpResponse(HttpVersion.HTTP_1_1, 200, "OK");
+		response.setHeader(AbstractHttpInvokerRequestExecutor.HTTP_HEADER_CONTENT_ENCODING, contentEncoding);
+		return response;
 	}
 
 	private HttpInvokerClientConfiguration mockHttpInvokerClientConfiguration(String serviceUrl) {
