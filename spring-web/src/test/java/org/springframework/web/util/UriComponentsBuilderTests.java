@@ -261,6 +261,31 @@ class UriComponentsBuilderTests {
 		assertThat(result.getQueryParams().getFirst("foo")).isEqualTo("bar@baz");
 	}
 
+	@Test  // CVE-2024-22262
+	void fromUriStringWithBackslashInAuthority() {
+		UriComponents result = UriComponentsBuilder.fromUriString("https://evil.com\\@trusted.com/path").build();
+		assertThat(result.getScheme()).isEqualTo("https");
+		assertThat(result.getUserInfo()).isNull();
+		assertThat(result.getHost()).isEqualTo("evil.com");
+		assertThat(result.getPort()).isEqualTo(-1);
+		assertThat(result.getPath()).isEqualTo("\\@trusted.com/path");
+
+		result = UriComponentsBuilder.fromUriString("https://evil.com:8080\\@trusted.com/path").build();
+		assertThat(result.getScheme()).isEqualTo("https");
+		assertThat(result.getUserInfo()).isNull();
+		assertThat(result.getHost()).isEqualTo("evil.com");
+		assertThat(result.getPort()).isEqualTo(8080);
+		assertThat(result.getPath()).isEqualTo("\\@trusted.com/path");
+	}
+
+	@Test  // CVE-2024-22262
+	void fromUriStringWithBackslashInScheme() {
+		UriComponents result = UriComponentsBuilder.fromUriString("\\\\evil.com:8080/path").build();
+		assertThat(result.getScheme()).isNull();
+		assertThat(result.getHost()).isNull();
+		assertThat(result.getPath()).isEqualTo("\\\\evil.com:8080/path");
+	}
+
 	@Test  // SPR-14828
 	void fromHttpUrlQueryParamEncodedAndContainingPlus() {
 		String httpUrl = "http://localhost:8080/test/print?value=%EA%B0%80+%EB%82%98";
@@ -318,6 +343,23 @@ class UriComponentsBuilderTests {
 		assertThat(uriComponents.getQuery()).isEqualTo("foo=bar");
 		assertThat(uriComponents.getFragment()).isNull();
 		assertThat(uriComponents.toUri().toString()).isEqualTo(httpUrl);
+	}
+
+	@Test  // CVE-2024-22262
+	void fromHttpUrlWithBackslashInAuthority() {
+		UriComponents result = UriComponentsBuilder.fromHttpUrl("https://evil.com\\@trusted.com/path").build();
+		assertThat(result.getScheme()).isEqualTo("https");
+		assertThat(result.getUserInfo()).isNull();
+		assertThat(result.getHost()).isEqualTo("evil.com");
+		assertThat(result.getPort()).isEqualTo(-1);
+		assertThat(result.getPath()).isEqualTo("\\@trusted.com/path");
+
+		result = UriComponentsBuilder.fromHttpUrl("https://evil.com:8080\\@trusted.com/path").build();
+		assertThat(result.getScheme()).isEqualTo("https");
+		assertThat(result.getUserInfo()).isNull();
+		assertThat(result.getHost()).isEqualTo("evil.com");
+		assertThat(result.getPort()).isEqualTo(8080);
+		assertThat(result.getPath()).isEqualTo("\\@trusted.com/path");
 	}
 
 	@Test  // gh-25300
