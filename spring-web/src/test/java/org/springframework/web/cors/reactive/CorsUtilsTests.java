@@ -44,6 +44,17 @@ public class CorsUtilsTests {
 	}
 
 	@Test
+	public void isCorsRequestWithUserInfoInOrigin() {
+		ServerHttpRequest request = get("http://domain.example/")
+				.header(HttpHeaders.ORIGIN, "http://domain.example[@evil.com").build();
+		assertThat(CorsUtils.isCorsRequest(request)).isTrue();
+
+		request = get("http://domain.example/")
+				.header(HttpHeaders.ORIGIN, "http://user@domain.example[@evil.com").build();
+		assertThat(CorsUtils.isCorsRequest(request)).isTrue();
+	}
+
+	@Test
 	public void isNotCorsRequest() {
 		ServerHttpRequest request = get("/").build();
 		assertThat(CorsUtils.isCorsRequest(request)).isFalse();
